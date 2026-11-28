@@ -268,5 +268,170 @@ Suppose Kubernetes starts a Pod.
 
 The pause container does not run your application, route all application traffic by itself, or create the whole Kubernetes Pod. It is a small infrastructure helper used by common container-runtime implementations.
 
+CNI:
 
 
+kubelet(Requests Pod sandbox creation) => CRI → container runtime(Prepares the Pod sandbox)
+The container runtime invokes the configured networking plugin to set up the Pod's network.
+Examples include Calico and Cilium
+The plugin is responsible for configuring networking, which can include creating interfaces, allocating an IP and setting up routes.
+
+It creates a virtual ethernet.
+Pod's network namespace (eth0) The Pod's network interface => Virtual Ethernet cable (veth pair)Worker node's network namespace
+                                                             vethXXXX
+                                                             The host-side interface
+
+
+IP Address Management(ipam) It is the component responsible for allocating and tracking IP addresses.
+Depending on the CNI implementation, IPAM may allocate addresses from a node's Pod CIDR, a plugin-managed pool, or another configured source.
+
+worker node learns where to send packets
+Suppose another process on Worker Node A wants to send a packet to 10.244.1.2.
+The host's networking system needs to know how to reach that address.
+The networking plugin configures the necessary routes, forwarding rules or other packet-processing mechanisms.
+
+kubelet: asks the runtime to create the Pod sandbox.
+Container runtime: invokes the networking integration.
+CNI plugin: connects the Pod to the host network, commonly using a veth pair.
+IPAM: allocates an IP address, such as 10.244.1.2.
+Networking configuration: establishes the routes or forwarding needed to deliver packets.
+
+Overlay networking — VXLAN or Geneve
+Original packet: 10.244.1.2 → 10.244.2.5 =>Encapsulation - Wrap the original packet in an outer packet - Outer destination: Worker Node B
+
+The physical network might know how to reach the worker nodes but not know how to route individual Pod IP addresses.
+The overlay solves this by wrapping the Pod packet inside a packet addressed to the destination worker.
+
+Original packet:
+Source IP:      10.244.1.2
+Destination IP: 10.244.2.5
+
+Outer packet:
+Source IP:      Worker A's IP
+Destination IP: Worker B's IP
+UDP destination port: 4789 (commonly used by VXLAN)
+
+VXLAN commonly uses UDP port 4789. Geneve is another encapsulation protocol, with UDP port 6081 as its default.
+
+Direct routing — BGP or native routing
+Now imagine the delivery company already knows the exact road to every destination. There is no need to put the parcel inside another outer package.
+Suppose:
+- Worker A owns Pod network 10.244.1.0/24.
+- Worker B owns Pod network 10.244.2.0/24.
+The network learns that Worker B is responsible for 10.244.2.0/24.
+
+BGP (Border Gateway Protocol) lets routers exchange information about which network prefixes they can reach.
+For example, a networking solution such as Calico can advertise Pod CIDR routes using BGP. Depending on the deployment, those routes may be exchanged with other nodes or with physical routers.
+Once the route is known, packets can be forwarded directly toward the correct node.
+
+eBPF — programmable networking inside the Linux kernel
+Imagine a security guard inside a building who checks each visitor and decides where they should go, without sending every visitor to a separate office for inspection.
+eBPF lets networking software run small, verified programs at specific points inside the Linux kernel. These programs can inspect packets, enforce policies and make forwarding decisions.
+Cilium is a popular Kubernetes networking solution that uses eBPF.
+
+Pod A sends a packet
+1. Destination: Pod B    => eBPF program in the Linux kernel -Examines traffic and applies configured 
+
+
+2. logicPolicy Allow or deny traffic
+&&
+ Forwarding
+Choose how traffic proceeds
+
+3. Packet continues toward Pod B
+
+
+Feature	                    Overlay (VXLAN)	              Direct routing (BGP/native)	       eBPF
+Basic idea	                Wrap the packet	                Route the original packet	Run programmable kernel logic
+Extra overlay headers      	Yes	                                No                     	Depends on the design
+Main requirement	        Reachable node network	          Appropriate Pod routes	Supported kernel and configured programs
+Example	Flannel VXLAN	    Calico                              BGP	                        Cilium
+What it describes	        Packet transport	                Packet routing	        Packet processing
+
+
+KUBE PROXY & SERVICE ABSTRACTION:
+
+
+clusterIp - The Service IP remains stable even when Pods change.
+Watches Service and EndpointSlice updates from the Kubernetes API server.
+Identifies the Service IP, ports and available backend endpoints.
+Programs networking rules or kernel load-balancing structures.
+The Linux kernel uses these rules to direct traffic to a selected backend Pod.
+
+DNAT (Destination Network Address Translation): Rewrites the destination IP address and, when needed, the destination port so traffic can reach the selected backend.
+
+Modes of Service forwarding
+A. iptables mode
+- kube-proxy creates rules in the Linux kernel's Netfilter/iptables infrastructure.
+- Rules direct traffic from a ClusterIP to one of its backend Pods.
+- Probabilistic rules can distribute connections among endpoints.
+PREROUTING
+    |
+    v
+KUBE-SERVICES
+    |
+    v
+Service-specific chain
+    |
+    v
+Endpoint-specific chain
+    |
+    v
+DNAT to backend Pod IP:port
+
+
+- Service: Provides a stable endpoint for accessing Pods.
+- ClusterIP: Virtual IP used to access a Service.
+- EndpointSlice: Contains information about backend endpoints.
+- kube-proxy: Programs networking state for Service forwarding in its supported modes.
+- DNAT: Rewrites the packet's destination to reach a selected backend.
+- iptables: Uses Netfilter rules and chains.
+- IPVS: Uses Linux kernel load-balancing functionality.
+- eBPF: Enables programmable kernel networking; Cilium can use it as a kube-proxy replacement.
+
+A. iptables mode
+- kube-proxy creates rules in the Linux kernel's Netfilter/iptables infrastructure.
+- Rules direct traffic from a ClusterIP to one of its backend Pods.
+- Probabilistic rules can distribute connections among endpoints.
+Simplified rule flow:
+PREROUTING
+    |
+    v
+KUBE-SERVICES
+    |
+    v
+Service-specific chain
+    |
+    v
+Endpoint-specific chain
+    |
+    v
+DNAT to backend Pod IP:port
+
+
+IPVS mode
+IPVS (IP Virtual Server) is a Linux kernel Layer 4 load-balancing facility.
+- kube-proxy configures virtual services and their backend servers.
+- IPVS uses kernel data structures optimized for service and backend lookup.
+
+
+eBPF mode — Cilium
+eBPF (extended Berkeley Packet Filter) allows verified programs to execute at supported Linux kernel hooks.
+Cilium can use eBPF to implement Kubernetes Service networking and replace kube-proxy in supported configurations.
+- The Cilium agent watches Kubernetes resources and maintains networking state.
+- eBPF programs use that state to select backend Pods and handle Service traffic.
+- Depending on the configuration, processing can occur at socket-level or packet-level hooks.
+- eBPF can also support network policies, load balancing and observability.
+
+Service: Provides a stable endpoint for accessing Pods.
+
+
+ClusterIP: Virtual IP used to access a Service.
+
+
+EndpointSlice: Contains information about backend endpoints.
+kube-proxy: Programs networking state for Service forwarding in its supported modes.
+DNAT: Rewrites the packet's destination to reach a selected backend.
+iptables: Uses Netfilter rules and chains.
+IPVS: Uses Linux kernel load-balancing functionality.
+eBPF: Enables programmable kernel networking; Cilium can use it as a kube-proxy replacement.
